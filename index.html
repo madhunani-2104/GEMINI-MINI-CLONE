@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Gemini AI Chat — index.html</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { font-family: system-ui, Arial; max-width: 760px; margin: 28px auto; padding: 12px; }
+    input, select, button, textarea { font-size: 16px; padding: 8px; margin: 6px 0; width: 100%; box-sizing: border-box; }
+    button { width: auto; cursor: pointer; }
+    #response { white-space: pre-wrap; background:#f6f6f6; padding:12px; border-radius:6px; margin-top:10px; min-height:60px; }
+    .small { font-size:13px; color:#666; }
+    .error { color: #8b0000; font-weight:600; }
+  </style>
+</head>
+<body>
+  <h2>Gemini AI Chat (index.html)</h2>
+
+  <label class="small">Your API key (for local testing only)</label>
+  <input id="apikey" value="AIzaSyDYnkex9v8p6pBxuXVNDr3qNmTXG6wnUTU" />
+
+  <div class="small">1) Click <strong>List Models</strong> to see which models your key can call (this helps avoid the 404 error).</div>
+  <button id="listModelsBtn">List Models</button>
+  <select id="modelSelect" size="6" style="height:140px;"></select>
+
+  <label class="small">2) Ask Gemini (type your question)</label>
+  <input id="prompt" placeholder="What is HTML?" value="what is html" />
+  <button id="askBtn">Ask Gemini</button>
+
+  <h4>Response:</h4>
+  <div id="response">No response yet.</div>
+
+  <h4>Error / logs:</h4>
+  <div id="log" class="small"></div>
+
+  <script>
+    const listBtn = document.getElementById('listModelsBtn');
+    const askBtn = document.getElementById('askBtn');
+    const modelSelect = document.getElementById('modelSelect');
+    const promptInput = document.getElementById('prompt');
+    const responseDiv = document.getElementById('response');
+    const logDiv = document.getElementById('log');
+    const apikeyInput = document.getElementById('apikey');
+
+    // Helper to write logs
+    function log(msg, isError=false) {
+      const p = document.createElement('div');
+      p.textContent = (new Date()).toLocaleTimeString() + ' — ' + msg;
+      if (isError) p.classList.add('error');
+      logDiv.prepend(p);
+    }
+
+    // 1) List available models for this API key
+    async function listModels() {
+      const key = apikeyInput.value.trim();
+      if (!key) { alert('Enter API key first'); return; }
+
+      modelSelect.innerHTML = '';
+      responseDiv.textContent = 'No response yet.';
+      log('Listing models…');
+
+      // Use models.list endpoint (no model specified)
+      const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`;
+      try {
+        const res = await fetch(url, { method:'GET' });
+        if (!res.ok) {
+          const txt = await res.text();
+          log(`models.list failed: ${res.status} ${res.statusText} — ${txt}`, true);
+          alert('Listing models failed — check logs. Common reasons: invalid API key, billing not enabled, or key lacks model access.');
+          return;
+        }
+        const data = await res.json();
+        // data.models is expected; but structure can vary - handle both
+        const models = data.models || data;
+        if (!models || models.length === 0) {
+          log('No models returned by models.list (empty response).', true);
+          return;
+        }
+
+        // Populate dropdown
+        models.forEach(m => {
+          // try to show a human friendly label
+          const name = m.name || m.model || JSON.stringify(m).slice(0,60);
+          const opt = document.createElement('option');
+          opt.textContent = name + (m.description ? " — " + (m.description.slice(0,80)) : '');
+          opt.value = name;
+          modelSelect.appendChild(opt);
+        });
+
+        log(`Found ${models.length} model(s). Choose one from the list.`);
+      } catch (e) {
+        log('Network or CORS error while listing models: ' + e.message, true);
+      }
+    }
+
+    // 2) Call generateContent on chosen model
+    async function askGemini() {
+      const key = apikeyInput.value.trim();
+      const model = modelSelect.value.trim();
+      const prompt = promptInput.value.trim();
+      if (!key) { alert('Enter API key'); return; }
+      if (!model) { alert('Pick a model first from the list'); return; }
+      if (!prompt) { alert('Type a prompt'); return; }
+
+      responseDiv.textContent = 'Thinking...';
+      log(`generateContent -> model=${model}`);
+
+      // Build URL: POST https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent
+      // Many public docs use the short model id like "gemini-2.5-flash" or the full name "models/..". The dropdown should show the correct name returned by models.list.
+      // If the model value is like "models/NAME", we will keep as-is; if shorter, use as-is too.
+      const url = `https://generativelanguage.googleapis.com/v1beta/${encodeURIComponent(model)}:generateContent`.replace('%2F', '/');
+
+      // Some doc examples: request body { "contents":[ {"parts":[ {"text":"..."} ]} ] }
+      const body = {
+        contents: [
+          { parts: [{ text: prompt }] }
+        ]
+      };
+
+      try {
+        const res = await fetch(url + `?key=${encodeURIComponent(key)}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            // docs often show x-goog-api-key header, but key in query parameter also used:
+            // 'x-goog-api-key': key
+          },
+          body: JSON.stringify(body)
+        });
+
+        const text = await res.text();
+        if (!res.ok) {
+          log(`generateContent failed: ${res.status} ${res.statusText} — ${text}`, true);
+          responseDiv.textContent = 'Error — see logs below.';
+          // Give explicit hint for 404
+          if (res.status === 404) {
+            log('404 error: This model may not be available for your key or API version. Try a different model from the list or enable billing / proper access in Google AI Studio.', true);
+          }
+          return;
+        }
+
+        // parse JSON and extract best textual response (format can vary by API / SDK versions)
+        let json;
+        try { json = JSON.parse(text); } catch (e) { json = null; }
+        let out = '';
+        if (json && json.candidates && json.candidates.length>0) {
+          // older/newer responses may put text under candidates[].output or .content
+          out = json.candidates.map(c => c.output || JSON.stringify(c)).join("\n\n");
+        } else if (json && json.outputs && json.outputs.length>0) {
+          out = json.outputs.map(o => (o.content || o.text || JSON.stringify(o))).join("\n\n");
+        } else if (json && json.results && json.results.length>0) {
+          out = JSON.stringify(json.results, null, 2);
+        } else {
+          out = typeof text === 'string' ? text : JSON.stringify(text, null, 2);
+        }
+
+        responseDiv.textContent = out || 'No textual output found in response (see logs).';
+        log('generateContent succeeded.');
+      } catch (e) {
+        log('Network/CORS error during generateContent: ' + e.message, true);
+        responseDiv.textContent = 'Network/CORS error — check console & logs.';
+      }
+    }
+
+    // Event wiring
+    listBtn.addEventListener('click', listModels);
+    askBtn.addEventListener('click', askGemini);
+
+    // Helpful quick-curl for terminal if you prefer:
+    const curlHint = `
+If you prefer terminal: list models with:
+curl "https://generativelanguage.googleapis.com/v1beta/models?key=YOUR_KEY"
+
+Then test a model (example):
+curl -H "Content-Type: application/json" \\
+  -X POST "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=YOUR_KEY" \\
+  -d '{ "contents":[{"parts":[{"text":"Explain HTML in one short sentence"}]}] }'
+`;
+    log(curlHint);
+  </script>
+</body>
+</html>
